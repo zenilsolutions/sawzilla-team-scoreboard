@@ -1,0 +1,91 @@
+{
+  "name": "sawzilla-team-scoreboard",
+  "productName": "Sawzilla Scoreboard",
+  "version": "0.1.0",
+  "description": "Warehouse team scoreboard: per-person picking, packing, speed and accuracy from ShipStation and Shopify.",
+  "main": "src/main/main.js",
+  "type": "module",
+  "author": "Zenil Solutions",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test tests/*.test.js",
+    "dist:mac": "electron-builder --mac --publish never",
+    "dist:win": "electron-builder --win --publish never",
+    "release": "electron-builder --publish always"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zenilsolutions/sawzilla-team-scoreboard.git"
+  },
+  "build": {
+    "appId": "com.zenilsolutions.sawzillascoreboard",
+    "productName": "Sawzilla Scoreboard",
+    "copyright": "Zenil Solutions",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "artifactName": "Sawzilla-Scoreboard-${version}-${os}-${arch}.${ext}",
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "category": "public.app-category.business",
+      "icon": "build/icon.png",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false
+    },
+    "dmg": {
+      "title": "Sawzilla Scoreboard ${version}"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true,
+      "shortcutName": "Sawzilla Scoreboard",
+      "runAfterFinish": true,
+      "license": "build/welcome.txt",
+      "artifactName": "Sawzilla-Scoreboard-Setup-${version}.${ext}"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "zenilsolutions",
+        "repo": "sawzilla-team-scoreboard",
+        "releaseType": "release"
+      }
+    ]
+  }
+}

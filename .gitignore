@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.DS_Store
+*.log
+# setup files and secrets never go in the repo
+*.sawzilla
+secrets.bin
+.env
+.env.*
