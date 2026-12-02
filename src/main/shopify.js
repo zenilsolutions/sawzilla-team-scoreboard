@@ -77,24 +77,26 @@ export function shopify({ domain, clientId, clientSecret }) {
 // Optional parts are dropped one by one if this store's access doesn't allow
 // them (for example staff names need extra permission on some plans).
 
+// Sizes are kept small because Shopify refuses any single query that would
+// cost more than 1,000 points; pageOrders halves the page size if it still does.
 const PARTS = {
   staff: 'staffMember { name }',
-  returns: `returns(first: 5) { nodes { createdAt returnLineItems(first: 20) { nodes {
+  returns: `returns(first: 3) { nodes { createdAt returnLineItems(first: 10) { nodes {
     ... on ReturnLineItem { quantity returnReasonNote customerNote returnReasonDefinition { handle name } } } } } }`,
-  events: 'events(first: 40, sortKey: CREATED_AT, reverse: true) { nodes { createdAt message } }',
+  events: 'events(first: 15, sortKey: CREATED_AT, reverse: true) { nodes { createdAt message } }',
 };
 
 /** Build the refunded-orders query with only the parts that work. */
 function refundQuery(parts) {
-  return `query ($q: String!, $after: String) {
-    orders(first: 40, after: $after, query: $q, sortKey: UPDATED_AT) {
+  return `query ($q: String!, $after: String, $n: Int!) {
+    orders(first: $n, after: $after, query: $q, sortKey: UPDATED_AT) {
       pageInfo { hasNextPage endCursor }
       nodes {
         id name createdAt
-        refunds(first: 10) {
+        refunds(first: 5) {
           id createdAt note ${parts.includes('staff') ? PARTS.staff : ''}
           totalRefundedSet { shopMoney { amount } }
-          refundLineItems(first: 25) { nodes { quantity lineItem { title sku } } }
+          refundLineItems(first: 10) { nodes { quantity lineItem { title sku } } }
         }
         ${parts.includes('returns') ? PARTS.returns : ''}
         ${parts.includes('events') ? PARTS.events : ''}
@@ -105,20 +107,29 @@ function refundQuery(parts) {
 
 /** Build the phone/draft orders query. */
 function draftOrderQuery(withEvents) {
-  return `query ($q: String!, $after: String) {
-    orders(first: 50, after: $after, query: $q, sortKey: CREATED_AT) {
+  return `query ($q: String!, $after: String, $n: Int!) {
+    orders(first: $n, after: $after, query: $q, sortKey: CREATED_AT) {
       pageInfo { hasNextPage endCursor }
       nodes { id name createdAt sourceName ${withEvents ? PARTS.events : ''} }
     }
   }`;
 }
 
-/** Page through an orders query. */
-async function pageOrders(client, query, q) {
+const tooCostly = e => /max cost|exceeds the single query|MAX_COST_EXCEEDED/i.test(e.message);
+
+/** Page through an orders query, shrinking the page if Shopify says it costs too much. */
+async function pageOrders(client, query, q, pageSize = 10) {
   const out = [];
   let after = null;
-  for (let i = 0; i < 100; i++) {
-    const data = await client.gql(query, { q, after });
+  let n = pageSize;
+  for (let i = 0; i < 500; i++) {
+    let data;
+    try {
+      data = await client.gql(query, { q, after, n });
+    } catch (e) {
+      if (e.graphql && tooCostly(e) && n > 1) { n = Math.max(1, Math.floor(n / 2)); i--; continue; }
+      throw e;
+    }
     out.push(...data.orders.nodes);
     if (!data.orders.pageInfo.hasNextPage) break;
     after = data.orders.pageInfo.endCursor;
@@ -164,7 +175,7 @@ export async function fetchRefunds(client, sinceIso) {
   const day = sinceIso.slice(0, 10);
   const q = `updated_at:>=${day} AND (financial_status:refunded OR financial_status:partially_refunded)`;
   const { result: orders, parts } = await withFallback(
-    use => pageOrders(client, refundQuery(use), q), ['staff', 'returns', 'events']);
+    use => pageOrders(client, refundQuery(use), q, 8), ['staff', 'returns', 'events']);
   const refunds = [];
   for (const o of orders) {
     const reasons = [], notes = [];
@@ -194,7 +205,7 @@ export async function fetchRefunds(client, sinceIso) {
 /** Phone/draft orders created since `sinceIso`, with who entered them when Shopify says. */
 export async function fetchDraftOrders(client, sinceIso) {
   const q = `created_at:>=${sinceIso.slice(0, 10)} AND source_name:shopify_draft_order`;
-  const { result } = await withFallback(use => pageOrders(client, draftOrderQuery(use.includes('events')), q), ['events']);
+  const { result } = await withFallback(use => pageOrders(client, draftOrderQuery(use.includes('events')), q, 25), ['events']);
   return result.map(o => ({
     id: o.id.split('/').pop(), name: o.name, createdAt: o.createdAt,
     staffName: actorFrom(o.events?.nodes, 'created this order|created an order|placed this order'),
