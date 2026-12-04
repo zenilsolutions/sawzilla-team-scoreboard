@@ -1,0 +1,52 @@
+# Checks every push to main: the tests, then the whole app end to end on
+# Windows, the way Gus uses it. Builds the installer, installs it (silently
+# here), and runs the installed app through the setup wizard, the email
+# reports, a restart and an upgrade from a 0.1.0-style data folder, against a
+# stand-in ShipStation and mail server (scripts/e2e). Screenshots of every
+# step are attached to the run.
+name: Check
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  windows-e2e:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Build the Windows installer
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --win --publish never
+      - name: Install it (one-click installer, silent here)
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist\Sawzilla-Scoreboard-Setup-*.exe | Select-Object -First 1
+          Start-Process -FilePath $setup.FullName -ArgumentList '/S' -Wait
+          $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter 'Sawzilla Scoreboard.exe' | Select-Object -First 1
+          if (-not $exe) { throw 'The installed app was not found' }
+          "APP_EXE=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Installed at $($exe.FullName)"
+      - name: Run the installed app end to end
+        shell: pwsh
+        run: node scripts/e2e/run.mjs e2e-out "$env:APP_EXE"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-e2e
+          path: |
+            e2e-out/*.png
+            e2e-out/*.json
+            e2e-out/*.txt
+            e2e-out/mail/*.eml
+            e2e-out/mail/index.jsonl
+          if-no-files-found: warn
