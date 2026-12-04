@@ -13,13 +13,19 @@ const out = process.argv[3];
 fs.mkdirSync(out, { recursive: true });
 let count = 0;
 
-/** Pull the decoded Subject line out of a raw message (handles =?UTF-8?B?...?= words). */
+/** Pull the decoded Subject line out of a raw message (RFC 2047 =?UTF-8?Q|B?...?= words). */
 function subjectOf(raw) {
   const m = /^Subject: (.*(?:\r?\n[ \t].*)*)/m.exec(raw);
   if (!m) return '';
-  return m[1].replace(/\r?\n[ \t]/g, ' ').replace(/=\?utf-8\?([bq])\?([^?]*)\?=/gi, (_, enc, text) =>
-    enc.toLowerCase() === 'b' ? Buffer.from(text, 'base64').toString('utf8')
-      : text.replace(/_/g, ' ').replace(/=([0-9a-f]{2})/gi, (__, h) => String.fromCharCode(parseInt(h, 16)))).replace(/\s+/g, ' ').trim();
+  // Adjacent encoded words are one string split anywhere (even inside a character):
+  // decode each to bytes, join the bytes, then read them as UTF-8.
+  const header = m[1].replace(/\?=\s+=\?/g, '?==?');
+  return header.replace(/(?:=\?utf-8\?[bq]\?[^?]*\?=)+/gi, run => {
+    const bytes = [...run.matchAll(/=\?utf-8\?([bq])\?([^?]*)\?=/gi)].map(([, enc, text]) => enc.toLowerCase() === 'b'
+      ? Buffer.from(text, 'base64')
+      : Buffer.from(text.replace(/_/g, ' ').replace(/=([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))), 'latin1'));
+    return Buffer.concat(bytes).toString('utf8');
+  }).replace(/\s+/g, ' ').trim();
 }
 
 net.createServer(sock => {
