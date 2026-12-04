@@ -1,7 +1,7 @@
 {
   "name": "sawzilla-team-scoreboard",
   "productName": "Sawzilla Scoreboard",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Warehouse team scoreboard: per-person picking, packing, speed and accuracy from ShipStation and Shopify.",
   "main": "src/main/main.js",
   "type": "module",
@@ -12,9 +12,12 @@
     "test": "node --test tests/*.test.js",
     "dist:mac": "electron-builder --mac --publish never",
     "dist:win": "electron-builder --win --publish never",
-    "release": "electron-builder --publish always"
+    "release": "electron-builder --publish always",
+    "e2e": "node scripts/e2e/run.mjs e2e-out"
   },
   "dependencies": {
+    "electron-updater": "^6.8.11",
+    "nodemailer": "^7.0.13",
     "qrcode": "^1.5.4"
   },
   "devDependencies": {
@@ -69,14 +72,13 @@
       "icon": "build/icon.png"
     },
     "nsis": {
-      "oneClick": false,
+      "oneClick": true,
       "perMachine": false,
-      "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": "always",
       "createStartMenuShortcut": true,
       "shortcutName": "Sawzilla Scoreboard",
       "runAfterFinish": true,
-      "license": "build/welcome.txt",
+      "deleteAppDataOnUninstall": false,
       "artifactName": "Sawzilla-Scoreboard-Setup-${version}.${ext}"
     },
     "publish": [

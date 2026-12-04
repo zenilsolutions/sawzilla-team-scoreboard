@@ -14,7 +14,7 @@ export function resendTagIds(tags = []) {
 
 /**
  * ds = {settings, people, shipments, orders, mistakes (logged by hand), reviews,
- *       refunds, drafts, tags}
+ *       refunds, drafts, tags, excused}
  */
 export function assemble(ds) {
   const settings = withDefaults(ds.settings);
@@ -30,6 +30,7 @@ export function assemble(ds) {
     manualMistakes: ds.mistakes || [],
     reviewItems: items,
     refunds: ds.refunds || [], drafts: ds.drafts || [],
+    excused: ds.excused || {},
   };
 }
 

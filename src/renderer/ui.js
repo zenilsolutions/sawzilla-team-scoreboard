@@ -93,3 +93,17 @@ export function enableTips(root = document) {
   });
   root.addEventListener('mouseleave', () => { tip?.remove(); tip = null; }, true);
 }
+
+/** Show an email exactly as it will be sent, in a sandboxed frame. */
+export function showEmailPreview(msg, title = 'Email preview') {
+  const back = document.createElement('div');
+  back.className = 'modal-back';
+  back.innerHTML = `<div class="modal" role="dialog" aria-label="${esc(title)}">
+    <header><div><b>${esc(title)}</b><div class="small muted">Subject: ${esc(msg.subject)}</div></div><button class="btn ghost small" id="mClose">Close ✕</button></header>
+    <iframe sandbox="" title="${esc(title)}"></iframe></div>`;
+  back.querySelector('iframe').srcdoc = msg.html;
+  const close = () => back.remove();
+  back.querySelector('#mClose').onclick = close;
+  back.onclick = e => { if (e.target === back) close(); };
+  document.body.append(back);
+}

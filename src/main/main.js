@@ -1,35 +1,51 @@
 // Sawzilla Scoreboard: the desktop app's main process.
-// Opens the window, keeps the data in sync every 10 minutes, runs the
-// shop-floor share link, and answers the screens' requests (IPC).
+// Opens the window, keeps the data in sync every 10 minutes, sends the email
+// reports on schedule, runs the shop-floor share link, and answers the
+// screens' requests (IPC).
+//
+// On Windows the app keeps running in the tray (next to the clock) when the
+// window is closed, and starts with Windows, so the emails go out even when
+// nobody has the scoreboard open. It also updates itself from GitHub.
 
-import { app, BrowserWindow, ipcMain, dialog, shell, screen, Menu } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog, shell, screen, Menu, Tray, nativeImage } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import * as store from './storage.js';
-import { runSync, isSyncing } from './sync.js';
+import { runSync, isSyncing, addNewPeople, diagnose, normalizeStoredIds } from './sync.js';
 import { shipstation } from './shipstation.js';
 import { shopify, testShopify, normalizeShopDomain } from './shopify.js';
 import { lockSetup, unlockSetup } from './setupfile.js';
 import { startShare, stopShare, shareStatus, newShareKey } from './share.js';
 import { assemble } from '../shared/assemble.js';
 import { boardReport, withDefaults, suggestTargets } from '../shared/metrics.js';
-import { checkForUpdate } from './updates.js';
+import { emailSettings } from '../shared/schedule.js';
+import { buildPersonEmail, buildTeamEmail } from '../shared/emails.js';
+import { sendTest, sendReport, runDueReports, recipients, explainMailError } from './mailer.js';
+import { checkForUpdate, startAutoUpdates } from './updates.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RENDERER = path.join(HERE, '..', 'renderer');
+const ASSETS = path.join(HERE, '..', 'assets');
 const SYNC_EVERY_MS = 10 * 60 * 1000;
+const EMAIL_CHECK_MS = 60 * 1000;
 const SHARE_PORT = 4810;
+const WINDOWS = process.platform === 'win32';
 
 // For testing and demos: SCOREBOARD_DATA_DIR=/some/folder keeps data apart from the real setup.
 if (process.env.SCOREBOARD_DATA_DIR) app.setPath('userData', process.env.SCOREBOARD_DATA_DIR);
 
 let win = null;
 let boardWin = null;
+let tray = null;
+let quitting = false;
+let updater = null;
+let updateReady = null;
 let syncTimer = null;
 let dataVersion = 0;
 let assembledCache = { version: -1, value: null };
+const startHidden = process.argv.includes('--hidden');
 
 // ---------- data helpers ----------
 
@@ -46,6 +62,8 @@ function dataset() {
     drafts: store.read('drafts', []),
     tags: store.read('sstags', []),
     ssUsers: store.read('ssusers', []),
+    excused: store.read('excused', {}),
+    emailLog: store.read('emailsent', {}),
     meta: store.read('meta', {}),
   };
 }
@@ -62,16 +80,23 @@ function dataChanged() {
   for (const w of BrowserWindow.getAllWindows()) w.webContents.send('data:changed');
 }
 
+/** Settings with the app's own defaults for running in the background. */
+function appSettings() {
+  const s = withDefaults(store.read('settings', {}));
+  return { ...s, runInBackground: s.runInBackground ?? WINDOWS, startAtLogin: s.startAtLogin ?? WINDOWS };
+}
+
 /** What the app knows about its own setup. */
 function state() {
   const secrets = store.readSecrets();
   const meta = store.read('meta', {});
-  const settings = withDefaults(store.read('settings', {}));
+  const settings = appSettings();
   return {
     version: app.getVersion(),
     configured: !!secrets.shipstation?.key && !!meta.shipmentsSyncedAt && !!settings.setupDone,
     shipstation: !!secrets.shipstation?.key,
     shopify: secrets.shopify?.clientId ? { domain: secrets.shopify.domain } : null,
+    email: secrets.email?.user ? { user: secrets.email.user, provider: secrets.email.provider, host: secrets.email.host, port: secrets.email.port, fromName: secrets.email.fromName } : null,
     secretsEncrypted: store.secretsEncrypted(),
     dataFolder: store.dataFolder(),
     syncing: isSyncing(),
@@ -79,7 +104,28 @@ function state() {
     share: shareStatus(),
     shareEnabled: !!settings.shareEnabled,
     platform: process.platform,
+    runInBackground: settings.runInBackground,
+    startAtLogin: settings.startAtLogin,
+    updateReady,
+    autoUpdates: WINDOWS && app.isPackaged,
   };
+}
+
+/** A support report with no keys, names or customer data, for when something looks wrong. */
+function supportReport() {
+  const meta = store.read('meta', {});
+  const s = appSettings();
+  const people = store.read('people', []);
+  return [
+    `Sawzilla Scoreboard ${app.getVersion()} on ${process.platform} ${process.getSystemVersion?.() || ''}`,
+    `Configured: ${state().configured} · ShipStation: ${!!store.readSecrets().shipstation?.key} · Shopify: ${!!store.readSecrets().shopify?.clientId} · Email: ${!!store.readSecrets().email?.pass}`,
+    `Last sync: ${meta.lastSyncAt ? new Date(meta.lastSyncAt).toISOString() : 'never'} ok=${meta.lastSyncOk} error=${meta.lastError || '-'}`,
+    `Shopify: ${meta.shopifyError || 'ok'} parts=${(meta.shopifyParts || []).join(',')}`,
+    `Data check: ${JSON.stringify(meta.diag || diagnose())}`,
+    `Team: ${people.length} people, ${people.filter(p => p.active !== false).length} on the board, ${people.filter(p => (p.ssUserIds || []).length).length} with a login, ${people.filter(p => p.email).length} with an email`,
+    `Targets: green ${s.paceGreen} yellow ${s.paceYellow} gap ${s.gapMinutes} tz ${s.timezone} fromData=${!!s.targetsFromData}`,
+    `Email: ${JSON.stringify({ ...emailSettings(s), managerEmail: emailSettings(s).managerEmail ? 'set' : '' })}`,
+  ].join('\n');
 }
 
 // ---------- sync ----------
@@ -92,12 +138,29 @@ async function syncNow(opts = {}) {
   return result;
 }
 
-/** Sync every 10 minutes while the app is open and set up. */
+/** Sync every 10 minutes while the app is running and set up. */
 function scheduleSync() {
   clearInterval(syncTimer);
   syncTimer = setInterval(() => {
     if (store.readSecrets().shipstation?.key) syncNow().catch(e => console.error(e));
   }, SYNC_EVERY_MS);
+}
+
+// ---------- email reports ----------
+
+/** Check once a minute whether a report is due, and send it. */
+function scheduleEmails() {
+  const tick = () => runDueReports({
+    getData: assembled,
+    // Fresh numbers first, unless a sync ran in the last 10 minutes.
+    beforeSend: async () => {
+      const meta = store.read('meta', {});
+      if (store.readSecrets().shipstation?.key && Date.now() - (meta.lastSyncAt || 0) > SYNC_EVERY_MS) await syncNow();
+    },
+    onSent: () => dataChanged(),
+  }).catch(e => console.error('[email]', e));
+  setInterval(tick, EMAIL_CHECK_MS);
+  setTimeout(tick, 15000);
 }
 
 // ---------- sharing ----------
@@ -115,13 +178,14 @@ async function setShare(enabled) {
   return startShare({ port: SHARE_PORT, key, getBoard: () => boardReport(assembled()) });
 }
 
-// ---------- windows ----------
+// ---------- windows, tray, start-up with Windows ----------
 
-/** The main window. */
-function createWindow() {
+/** The main window. Closing it on Windows keeps the app in the tray (if set). */
+function createWindow({ show = true } = {}) {
   win = new BrowserWindow({
-    width: 1320, height: 860, minWidth: 980, minHeight: 640,
+    width: 1320, height: 860, minWidth: 980, minHeight: 640, show,
     title: 'Sawzilla Scoreboard',
+    icon: path.join(ASSETS, 'icon.png'),
     backgroundColor: '#14181b',
     webPreferences: { preload: path.join(HERE, 'preload.cjs'), contextIsolation: true, sandbox: true },
   });
@@ -130,8 +194,46 @@ function createWindow() {
     win.webContents.on('console-message', e => console.log(`[renderer] ${e.message}`));
     win.webContents.on('preload-error', (_e, p, err) => console.log(`[preload] ${p}: ${err}`));
   }
+  win.on('close', e => {
+    if (quitting || !tray || !appSettings().runInBackground) return;
+    e.preventDefault();
+    win.hide();
+    if (!store.read('meta', {}).trayHintShown) {
+      tray.displayBalloon?.({ title: 'Sawzilla Scoreboard is still running', content: 'It keeps syncing and sends the email reports. Right-click this icon to open it or to quit.', iconType: 'info' });
+      const meta = store.read('meta', {}); meta.trayHintShown = true; store.write('meta', meta);
+    }
+  });
   win.on('closed', () => { win = null; });
   win.webContents.setWindowOpenHandler(({ url }) => { openSafe(url); return { action: 'deny' }; });
+}
+
+/** Bring the main window back (from the tray or a second launch). */
+function showMain() {
+  if (!win) createWindow();
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+
+/** The tray icon next to the Windows clock: open, floor board, sync, quit. */
+function createTray() {
+  if (!WINDOWS || tray) return;
+  tray = new Tray(nativeImage.createFromPath(path.join(ASSETS, 'tray.png')).resize({ width: 16, height: 16 }));
+  tray.setToolTip('Sawzilla Scoreboard');
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Open Sawzilla Scoreboard', click: showMain },
+    { label: 'Floor board', click: () => openBoard() },
+    { label: 'Sync now', click: () => syncNow().catch(() => {}) },
+    { type: 'separator' },
+    { label: 'Quit (stops the emails)', click: () => { quitting = true; app.quit(); } },
+  ]));
+  tray.on('click', showMain);
+}
+
+/** Start with Windows (quietly, in the tray) when the setting is on. Installed app only. */
+function applyLoginItem() {
+  if (!app.isPackaged || !WINDOWS) return;
+  app.setLoginItemSettings({ openAtLogin: !!appSettings().startAtLogin, args: ['--hidden'] });
 }
 
 /**
@@ -146,6 +248,7 @@ function openBoard() {
   boardWin = new BrowserWindow({
     x: target.bounds.x, y: target.bounds.y, width: target.bounds.width, height: target.bounds.height,
     fullscreen: true, autoHideMenuBar: true, backgroundColor: '#0d1114', title: 'Sawzilla Scoreboard · Floor board',
+    icon: path.join(ASSETS, 'icon.png'),
     webPreferences: { preload: path.join(HERE, 'preload.cjs'), contextIsolation: true, sandbox: true },
   });
   boardWin.loadFile(path.join(RENDERER, 'board.html'));
@@ -156,7 +259,7 @@ function openBoard() {
 function openSafe(url) {
   try {
     const u = new URL(url);
-    const ok = u.protocol === 'https:' && /(^|\.)(shipstation\.com|shopify\.com|shopify\.dev|github\.com)$/.test(u.hostname);
+    const ok = u.protocol === 'https:' && /(^|\.)(shipstation\.com|shopify\.com|shopify\.dev|github\.com|myaccount\.google\.com|support\.google\.com)$/.test(u.hostname);
     if (ok) shell.openExternal(url);
   } catch { /* ignore bad links */ }
 }
@@ -191,7 +294,9 @@ function registerIpc() {
   ipcMain.handle('open:external', (_e, url) => openSafe(url));
   ipcMain.handle('report:save', (e, kind) => saveCapture(kind === 'png' ? 'png' : 'pdf', e.sender));
   ipcMain.handle('update:check', () => checkForUpdate(app.getVersion()));
+  ipcMain.handle('update:install', () => updater?.install(false));
   ipcMain.handle('targets:suggest', () => suggestTargets(assembled()));
+  ipcMain.handle('support:report', () => supportReport());
 
   ipcMain.handle('ss:test', async (_e, { key, secret }) => {
     try {
@@ -216,13 +321,22 @@ function registerIpc() {
   });
 
   ipcMain.handle('people:save', (_e, people) => { store.write('people', people); dataChanged(); });
+  ipcMain.handle('people:addFromLogins', () => {
+    const meta = store.read('meta', {});
+    addNewPeople(meta);
+    meta.diag = diagnose();
+    store.write('meta', meta);
+    dataChanged();
+    return store.read('people', []).length;
+  });
   ipcMain.handle('people:ignoreUser', (_e, userId) => {
     const meta = store.read('meta', {});
-    meta.ignoredUserIds = [...new Set([...(meta.ignoredUserIds || []), String(userId)])];
+    meta.ignoredUserIds = [...new Set([...(meta.ignoredUserIds || []), String(userId).toLowerCase()])];
     store.write('meta', meta);
   });
   ipcMain.handle('settings:save', (_e, patch) => {
     store.write('settings', { ...store.read('settings', {}), ...patch });
+    if ('startAtLogin' in patch) applyLoginItem();
     dataChanged();
     return withDefaults(store.read('settings', {}));
   });
@@ -241,6 +355,60 @@ function registerIpc() {
     store.write('mistakes', store.read('mistakes', []).filter(m => m.id !== id));
     dataChanged();
   });
+  // Take a person's day off the clock (or put it back with reason = null).
+  ipcMain.handle('excuse:set', (_e, { personId, day, reason, note }) => {
+    const excused = { ...store.read('excused', {}) };
+    const key = `${personId}|${day}`;
+    if (reason) excused[key] = { reason, note: note || '', at: new Date().toISOString() };
+    else delete excused[key];
+    store.write('excused', excused);
+    dataChanged();
+  });
+
+  // ----- email -----
+  ipcMain.handle('email:save', async (_e, { connection, schedule }) => {
+    if (connection) {
+      const secrets = store.readSecrets();
+      const keepPass = !connection.pass && secrets.email?.pass;
+      secrets.email = { ...connection, pass: keepPass ? secrets.email.pass : connection.pass };
+      if (connection.remove) delete secrets.email;
+      await store.writeSecrets(secrets);
+    }
+    if (schedule) {
+      const settings = store.read('settings', {});
+      const prev = emailSettings(settings);
+      const next = { ...prev, ...schedule };
+      if (next.enabled && !prev.enabled) next.enabledAt = Date.now();
+      store.write('settings', { ...settings, email: next });
+    }
+    dataChanged();
+    return state();
+  });
+  ipcMain.handle('email:test', async (_e, { connection, to }) => {
+    const saved = store.readSecrets().email || {};
+    return sendTest({ ...saved, ...connection, pass: connection?.pass || saved.pass }, to);
+  });
+  ipcMain.handle('email:preview', (_e, { personId, kind }) => {
+    const data = assembled();
+    const msg = personId === 'team' ? buildTeamEmail(data, kind) : buildPersonEmail(data, personId, kind);
+    return msg ? { subject: msg.subject, html: msg.html } : null;
+  });
+  ipcMain.handle('email:sendNow', async (_e, kind) => {
+    try {
+      if (!store.readSecrets().email?.pass) return { ok: false, error: 'Set up the email account first.' };
+      if (!recipients(store.read('people', [])).length && !emailSettings(store.read('settings', {})).managerEmail) return { ok: false, error: 'Nobody has an email address yet. Add them in the team list.' };
+      if (store.readSecrets().shipstation?.key) await syncNow().catch(() => {});
+      const entry = { attempts: 1, at: Date.now(), manual: true };
+      const res = await sendReport(assembled(), kind, Date.now(), entry);
+      entry.done = !res.failed.length;
+      entry.error = res.failed.map(f => `${f.to}: ${f.error}`).join('; ') || null;
+      const log = store.read('emailsent', {});
+      log[`manual:${kind}:${Date.now()}`] = entry;
+      store.write('emailsent', log);
+      dataChanged();
+      return { ok: true, ...res };
+    } catch (e) { return { ok: false, error: explainMailError(e) }; }
+  });
 
   ipcMain.handle('share:set', (_e, enabled) => setShare(!!enabled).then(s => ({ ok: true, share: s })).catch(e => ({ ok: false, error: e.message })));
 
@@ -250,6 +418,7 @@ function registerIpc() {
       people: store.read('people', []),
       settings: { ...store.read('settings', {}), shareEnabled: false, shareKey: undefined },
       ignoredUserIds: store.read('meta', {}).ignoredUserIds || [],
+      excused: store.read('excused', {}),
     };
     const text = lockSetup(setup, passphrase);
     const { canceled, filePath } = await dialog.showSaveDialog(BrowserWindow.fromWebContents(e.sender), {
@@ -273,48 +442,73 @@ function registerIpc() {
       await store.writeSecrets(setup.secrets || {});
       if (setup.people) store.write('people', setup.people);
       if (setup.settings) store.write('settings', { ...setup.settings, setupDone: false });
+      if (setup.excused) store.write('excused', setup.excused);
       const meta = store.read('meta', {});
       meta.ignoredUserIds = setup.ignoredUserIds || [];
       store.write('meta', meta);
+      normalizeStoredIds();
       scheduleSync();
-      return { ok: true, people: (setup.people || []).length, shopify: !!setup.secrets?.shopify };
+      return { ok: true, people: (setup.people || []).length, shopify: !!setup.secrets?.shopify, email: !!setup.secrets?.email };
     } catch (e) { return { ok: false, error: e.message }; }
+  });
+  ipcMain.handle('app:setBackground', (_e, patch) => {
+    store.write('settings', { ...store.read('settings', {}), ...patch });
+    applyLoginItem();
+    return state();
   });
   ipcMain.handle('app:erase', () => { store.eraseAll(); dataChanged(); return state(); });
 }
 
-// ---------- test-only screenshots ----------
+// ---------- automated test run (screenshots and scripted clicks) ----------
 
 /**
- * SCOREBOARD_SHOTS=dashboard,returns,settings,board,person with
- * SCOREBOARD_SHOT_DIR=/folder saves a PNG of each screen, then quits.
- * Used to check the screens without clicking through them by hand.
+ * Used to check the screens without clicking through them by hand, on this
+ * computer and on the Windows test machine (scripts/e2e):
+ *   SCOREBOARD_SHOTS=dashboard,returns,settings,board,person  (screen names)
+ *   SCOREBOARD_SHOTS=@steps.json  (a list of {wait}, {js}, {until}, {shot}, {board}, {state})
+ * with SCOREBOARD_SHOT_DIR=/folder for the pictures. The app quits at the end.
  */
 async function takeShots() {
   const dir = process.env.SCOREBOARD_SHOT_DIR;
-  const names = process.env.SCOREBOARD_SHOTS.split(',');
+  const spec = process.env.SCOREBOARD_SHOTS;
   const wait = ms => new Promise(r => setTimeout(r, ms));
+  const js = code => win.webContents.executeJavaScript(code);
+  const shot = async (name, w = win) => fs.writeFileSync(path.join(dir, `${name}.png`), (await w.capturePage()).toPNG());
+  const steps = spec.startsWith('@')
+    ? JSON.parse(fs.readFileSync(spec.slice(1), 'utf8'))
+    : spec.split(',').flatMap(name => name === 'board' ? [{ board: 'board' }]
+      : name.startsWith('js:') ? [{ js: name.slice(3) }, { wait: 1200 }]
+      : name === 'person' ? [{ js: "document.querySelector('tbody tr[data-id]')?.click()" }, { wait: 1500 }, { shot: 'person' }]
+      : [{ js: `location.hash = '#/${name}'` }, { wait: 1500 }, { shot: name }]);
+  if (!win.isVisible()) win.show();
   win.setSize(1440, 900);
   await wait(2500);
-  for (const name of names) {
-    if (name === 'board') {
-      openBoard();
-      boardWin.setFullScreen(false);
-      boardWin.setSize(1920, 1080);
-      await wait(3000);
-      fs.writeFileSync(path.join(dir, 'board.png'), (await boardWin.capturePage()).toPNG());
-      boardWin.close();
-      continue;
+  for (const step of steps) {
+    try {
+      if (step.wait) await wait(step.wait);
+      if (step.js) await js(step.js);
+      if (step.until) {
+        const until = Date.now() + (step.timeout || 60000);
+        while (!(await js(step.until))) { if (Date.now() > until) throw new Error(`timed out waiting for ${step.until}`); await wait(500); }
+      }
+      if (step.shot) await shot(step.shot);
+      if (step.board) {
+        openBoard();
+        boardWin.setFullScreen(false);
+        boardWin.setSize(1920, 1080);
+        await wait(3000);
+        await shot(step.board, boardWin);
+        boardWin.close();
+      }
+      if (step.state) {
+        fs.writeFileSync(step.state, JSON.stringify({ ...state(), people: store.read('people', []).length, emailsLogged: Object.keys(store.read('emailsent', {})).length, diag: diagnose() }, null, 1));
+      }
+    } catch (e) {
+      console.error('[shots] step failed', JSON.stringify(step).slice(0, 200), e.message);
+      fs.appendFileSync(path.join(dir, 'errors.txt'), `${JSON.stringify(step).slice(0, 300)} -> ${e.message}\n`);
     }
-    if (name.startsWith('js:')) { await win.webContents.executeJavaScript(name.slice(3)); await wait(1200); continue; }
-    if (name === 'person') {
-      await win.webContents.executeJavaScript("document.querySelector('tbody tr[data-id]')?.click()");
-    } else {
-      await win.webContents.executeJavaScript(`location.hash = '#/${name}'`);
-    }
-    await wait(1500);
-    fs.writeFileSync(path.join(dir, `${name}.png`), (await win.capturePage()).toPNG());
   }
+  quitting = true;
   app.quit();
 }
 
@@ -323,18 +517,47 @@ async function takeShots() {
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
+  app.on('second-instance', () => showMain());
+  app.on('before-quit', () => { quitting = true; });
   app.whenReady().then(async () => {
     await store.loadSecrets();
+    // Bring data saved by older versions up to date, and make sure anyone who
+    // printed labels is on the team (fixes setups where names never showed).
+    normalizeStoredIds();
+    if (store.read('shipments', []).length) {
+      const meta = store.read('meta', {});
+      addNewPeople(meta);
+      meta.diag = diagnose();
+      store.write('meta', meta);
+    }
     if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
     registerIpc();
-    createWindow();
+    const testing = !!(process.env.SCOREBOARD_SHOTS && process.env.SCOREBOARD_SHOT_DIR);
+    createWindow({ show: !startHidden || testing });
+    if (!testing) {
+      createTray();
+      applyLoginItem();
+      if (WINDOWS && app.isPackaged) {
+        startAutoUpdates(version => {
+          updateReady = version;
+          for (const w of BrowserWindow.getAllWindows()) w.webContents.send('data:changed');
+        }).then(u => {
+          updater = u;
+          // Sitting in the tray overnight: install the update quietly.
+          setInterval(() => {
+            const h = new Date().getHours();
+            if (updater.ready() && (!win || !win.isVisible()) && h >= 1 && h < 5) updater.install(true);
+          }, 15 * 60000);
+        }).catch(e => console.warn('[update]', e.message));
+      }
+    }
     scheduleSync();
+    scheduleEmails();
     const settings = store.read('settings', {});
     if (settings.shareEnabled) setShare(true).catch(e => console.error('[share]', e.message));
-    if (store.readSecrets().shipstation?.key) syncNow().catch(e => console.error(e));
-    if (process.env.SCOREBOARD_SHOTS && process.env.SCOREBOARD_SHOT_DIR) takeShots().catch(e => { console.error(e); app.quit(); });
-    app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) createWindow(); });
+    if (store.readSecrets().shipstation?.key && store.readSecrets().shipstation.key !== 'demo') syncNow().catch(e => console.error(e));
+    if (testing) takeShots().catch(e => { console.error(e); app.quit(); });
+    app.on('activate', () => showMain());
   });
-  app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+  app.on('window-all-closed', () => { if (process.platform !== 'darwin' && !tray) app.quit(); });
 }

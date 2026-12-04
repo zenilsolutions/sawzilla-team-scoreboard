@@ -52,7 +52,9 @@ function topBar(active) {
         <button class="btn small" id="boardBtn" title="Open the floor board full screen (on the TV if one is connected)">Floor board ▸</button>
       </div>
     </header>
-    ${app.update?.newer ? `<div class="banner noprint">A new version (${esc(app.update.version)}) is ready. <button class="btn small" id="updBtn">Download it</button></div>` : ''}
+    ${s.updateReady ? `<div class="banner noprint">Version ${esc(s.updateReady)} is downloaded. <button class="btn small" id="installBtn">Restart to update</button><span class="small">(or it installs by itself tonight)</span></div>`
+      : app.update?.newer && s.autoUpdates ? `<div class="banner noprint">A new version (${esc(app.update.version)}) is downloading by itself. You'll get a "Restart to update" button here.</div>`
+      : app.update?.newer ? `<div class="banner noprint">A new version (${esc(app.update.version)}) is ready. <button class="btn small" id="updBtn">Download it</button></div>` : ''}
     ${app.state.meta?.shopifyError ? `<div class="banner noprint">Shopify couldn't be read: ${esc(app.state.meta.shopifyError)} · <a href="#/settings">Check the connection</a></div>` : ''}`;
 }
 
@@ -66,6 +68,7 @@ function wireTop() {
   });
   document.getElementById('boardBtn')?.addEventListener('click', () => window.sz.openBoard());
   document.getElementById('updBtn')?.addEventListener('click', () => window.sz.open(app.update.url));
+  document.getElementById('installBtn')?.addEventListener('click', () => window.sz.installUpdate());
 }
 
 /** Draw the screen named in the address (#/dashboard, #/returns, #/settings). */

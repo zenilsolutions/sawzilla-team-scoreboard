@@ -26,7 +26,7 @@ const PEOPLE = [
   { name: 'Drew (sample)', perHour: 6, start: 8 * 60, late: 0.6 },
   { name: 'Emery (sample)', perHour: 7.5, start: 12 * 60, late: 0, hours: 4.5 },
 ];
-const people = PEOPLE.map((p, i) => ({ id: `p${i}`, name: p.name, active: true, ssUserIds: [`u${i}`], shopifyNames: [p.name], startTime: `${String(Math.floor(p.start / 60)).padStart(2, '0')}:00`, workdays: null }));
+const people = PEOPLE.map((p, i) => ({ id: `p${i}`, name: p.name, active: true, ssUserIds: [`u${i}`], shopifyNames: [p.name], email: `${p.name.split(' ')[0].toLowerCase()}@example.com`, startTime: `${String(Math.floor(p.start / 60)).padStart(2, '0')}:00`, workdays: null }));
 const ssusers = PEOPLE.map((p, i) => ({ userId: `u${i}`, name: p.name, userName: `user${i}` }));
 const shipments = [], orders = [], refunds = [];
 let oid = 1;

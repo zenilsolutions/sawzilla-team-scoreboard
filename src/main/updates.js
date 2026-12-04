@@ -26,3 +26,31 @@ export async function checkForUpdate(current) {
     return { newer: false };
   }
 }
+
+// ---------- automatic updates (Windows) ----------
+// On Windows the installed app downloads new versions from the GitHub release
+// by itself (electron-updater reads latest.yml there) and installs them when
+// the app restarts, or overnight while it sits in the tray. On a Mac that
+// needs a paid Apple signing certificate, so Macs keep the banner above.
+
+let ready = null;
+
+/** Start checking for updates now and every 4 hours. onReady(version) when one is downloaded. */
+export async function startAutoUpdates(onReady) {
+  const { default: updater } = await import('electron-updater');
+  const { autoUpdater } = updater;
+  autoUpdater.autoDownload = true;
+  autoUpdater.autoInstallOnAppQuit = true;
+  autoUpdater.logger = null;
+  autoUpdater.on('update-downloaded', info => { ready = info.version; onReady(info.version); });
+  autoUpdater.on('error', e => console.warn('[update]', e?.message || e));
+  const check = () => autoUpdater.checkForUpdates().catch(e => console.warn('[update]', e?.message || e));
+  setTimeout(check, 30000);
+  setInterval(check, 4 * 3600e3);
+  return {
+    /** The downloaded version waiting to install, or null. */
+    ready: () => ready,
+    /** Restart into the new version now. */
+    install: (silent = false) => autoUpdater.quitAndInstall(silent, true),
+  };
+}

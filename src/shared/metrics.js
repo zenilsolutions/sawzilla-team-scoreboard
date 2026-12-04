@@ -16,6 +16,10 @@
 //      limit, plus a small allowance for picking the first order.
 //   4. MISTAKES = returns/reships traced back to the order + mistakes Gus logs.
 //   5. ON TIME = first label of the day vs the person's start time.
+//   6. FAIR TO AN OFF DAY: a day Gus excuses (receiving, phone duty, training,
+//      sick) keeps its points but leaves the clock out. In a week or month the
+//      color sets aside each person's slowest day (one per 5 days worked), and
+//      one late day or one mistake is never worse than yellow.
 //
 // Data shape (built by the main process from ShipStation + Shopify):
 //   settings   see DEFAULT_SETTINGS
@@ -23,7 +27,9 @@
 //   shipments  [{id, orderId, orderNumber, userId, at, voided, isReturn, units, lines}]
 //   orders     [{id, orderNumber, paidAt, status, assignedUserId, units, lines, tagIds:[], shipKey}]
 //   mistakes   [{id, personId, orderNumber, kind, date, note, source}]   (already resolved to people)
+//   excused    {'personId|YYYY-MM-DD': {reason, note}}   days Gus took off the clock
 
+import { uid } from './ids.js';
 import { localDate, localMinutes, businessHours, addDays, weekday, parseTime, mondayOf } from './time.js';
 
 export const DEFAULT_SETTINGS = {
@@ -114,8 +120,8 @@ export function periodDays(kind, offset, todayStr) {
 /** Map a ShipStation user id to the person it belongs to. */
 export function personResolver(people) {
   const m = new Map();
-  for (const p of people) for (const u of p.ssUserIds || []) m.set(String(u), p.id);
-  return uid => (uid == null ? null : m.get(String(uid)) ?? UNLINKED);
+  for (const p of people) for (const u of p.ssUserIds || []) m.set(uid(u), p.id);
+  return id => (uid(id) == null ? null : m.get(uid(id)) ?? UNLINKED);
 }
 
 /** Map a Shopify staff name (from refunds / order history) to a person. */
@@ -194,10 +200,23 @@ export function readDay(times, s) {
 function emptyRow(person) {
   return {
     person, packages: 0, units: 0, picked: 0, points: 0, pickPoints: 0, packPoints: 0,
-    hours: 0, days: {}, firstMinutes: [], lateDays: 0, scheduledDays: 0,
-    breaks: 0, breakMinutes: 0, batchDays: 0, mistakes: 0, mistakeList: [],
+    hours: 0, pacePoints: 0, days: {}, firstMinutes: [], lateDays: 0, scheduledDays: 0,
+    breaks: 0, breakMinutes: 0, batchDays: 0, excusedDays: 0, mistakes: 0, mistakeList: [],
   };
 }
+
+/** One person's numbers for one day. */
+const emptyDay = () => ({ points: 0, packPoints: 0, pickPoints: 0, packages: 0 });
+
+/** Reasons Gus can give for taking a day off the clock. */
+export const EXCUSE_REASONS = {
+  receiving: 'Receiving / stocking',
+  phones: 'Phones / customer service',
+  training: 'Training someone',
+  short: 'Half day / left early',
+  sick: 'Sick or hurt',
+  other: 'Other',
+};
 
 /** Was this person expected at work on this day? */
 function isTheirWorkday(person, day, s) {
@@ -213,6 +232,7 @@ export function scorePeople(data, days, nowMs = Date.now()) {
   const s = withDefaults(data.settings);
   const wanted = new Set(days);
   const today = localDate(nowMs, s.timezone);
+  const excused = data.excused || {};
   const rows = new Map(data.people.map(p => [p.id, emptyRow(p)]));
   const row = id => rows.get(id);
   const labelTimes = new Map();
@@ -224,8 +244,8 @@ export function scorePeople(data, days, nowMs = Date.now()) {
     packer.packages++;
     packer.units += c.units;
     packer.packPoints += c.packPoints;
-    const d = (packer.days[c.day] ??= { points: 0, packages: 0 });
-    d.points += c.packPoints; d.packages++;
+    const d = (packer.days[c.day] ??= emptyDay());
+    d.points += c.packPoints; d.packPoints += c.packPoints; d.packages++;
     const key = `${c.packer}|${c.day}`;
     if (!labelTimes.has(key)) labelTimes.set(key, []);
     labelTimes.get(key).push(new Date(c.at).getTime());
@@ -235,27 +255,35 @@ export function scorePeople(data, days, nowMs = Date.now()) {
       picker.picked++;
       if (c.pickPoints) {
         picker.pickPoints += c.pickPoints;
-        const pd = (picker.days[c.day] ??= { points: 0, packages: 0 });
-        pd.points += c.pickPoints;
+        const pd = (picker.days[c.day] ??= emptyDay());
+        pd.points += c.pickPoints; pd.pickPoints += c.pickPoints;
       }
     }
   }
 
-  // The working day of each person, from their own label times.
+  // The working day of each person, from their own label times. An excused
+  // day keeps its points but stays off the clock: no pace, breaks or late.
   for (const [key, times] of labelTimes) {
     const [pid, day] = key.split('|');
     const r = row(pid);
     const read = readDay(times, s);
-    r.days[day].read = read;
+    const dd = r.days[day];
+    dd.read = read;
+    const ex = excused[`${pid}|${day}`];
+    if (ex) { dd.excused = ex.reason || 'other'; r.excusedDays++; continue; }
     r.hours += read.hours;
+    r.pacePoints += dd.packPoints;
     r.breaks += read.breaks;
     r.breakMinutes += read.breakMinutes;
     if (read.batchPrinted) r.batchDays++;
+    dd.pace = read.hours >= 0.5 ? dd.packPoints / read.hours : null;
+    dd.paceLight = lightHigh(dd.pace, s.paceGreen, s.paceYellow);
     const firstMin = localMinutes(read.first, s.timezone);
     r.firstMinutes.push(firstMin);
     if (r.person.startTime && isTheirWorkday(r.person, day, s) &&
         firstMin > parseTime(r.person.startTime) + s.startGraceMin) {
       r.lateDays++;
+      dd.late = true;
     }
   }
   // Days they were expected but shipped nothing (and the day is over).
@@ -275,25 +303,57 @@ export function scorePeople(data, days, nowMs = Date.now()) {
     r.mistakeList.push(m);
   }
 
-  const out = [...rows.values()].filter(r => r.person.active !== false).map(r => finishRow(r, s));
+  const multiDay = days.length > 1;
+  const out = [...rows.values()].filter(r => r.person.active !== false).map(r => finishRow(r, s, multiDay));
   out.sort((a, b) => b.points - a.points || b.packages - a.packages);
   return { rows: out, unlinked };
 }
 
+/**
+ * Pace with the slowest off day(s) set aside, so one off day doesn't color a
+ * whole week. Up to one day per 5 days worked is set aside (a week: 1, a
+ * month: about 4), only days that weren't green themselves, and only when at
+ * least 3 days count. Returns {pace, setAside: [days]}.
+ */
+export function forgivingPace(r) {
+  const judged = Object.entries(r.days)
+    .filter(([, d]) => d.read && !d.excused && d.read.hours >= 1 && d.packPoints > 0)
+    .map(([day, d]) => ({ day, pts: d.packPoints, hrs: d.read.hours, off: d.paceLight !== 'green' }));
+  if (judged.length < 3) return { pace: r.pace, setAside: [] };
+  judged.sort((a, b) => a.pts / a.hrs - b.pts / b.hrs);
+  const n = judged.slice(0, Math.max(1, Math.floor(judged.length / 5))).filter(d => d.off).length;
+  if (!n) return { pace: r.pace, setAside: [] };
+  const kept = judged.slice(n);
+  const hrs = kept.reduce((a, d) => a + d.hrs, 0);
+  const pace = hrs >= 0.5 ? kept.reduce((a, d) => a + d.pts, 0) / hrs : r.pace;
+  if (r.pace == null || pace <= r.pace) return { pace: r.pace, setAside: [] };
+  return { pace, setAside: judged.slice(0, n).map(d => d.day) };
+}
+
 /** Totals, rates and lights for one person's row. */
-function finishRow(r, s) {
+function finishRow(r, s, multiDay = false) {
   r.points = r.packPoints + r.pickPoints;
   r.daysWorked = Object.keys(r.days).filter(d => r.days[d].packages > 0 || r.days[d].points > 0).length;
-  r.pace = r.hours >= 0.5 ? r.packPoints / r.hours : null;
+  r.pace = r.hours >= 0.5 ? r.pacePoints / r.hours : null;
   r.pointsPerDay = r.daysWorked ? r.points / r.daysWorked : null;
   r.avgFirstMinutes = r.firstMinutes.length
     ? r.firstMinutes.reduce((a, b) => a + b, 0) / r.firstMinutes.length : null;
   r.mistakesPer100 = r.packages ? (r.mistakes / r.packages) * 100 : (r.mistakes ? Infinity : null);
   r.accuracy = r.packages ? Math.max(0, 1 - r.mistakes / r.packages) : null;
 
-  r.paceLight = r.pace != null
-    ? lightHigh(r.pace, s.paceGreen, s.paceYellow)
-    : r.pickPoints > 0 ? lightHigh(r.pointsPerDay / 8, s.paceGreen, s.paceYellow) : null;
+  // Days on target: of the days on the clock, how many were green on pace.
+  const clocked = Object.values(r.days).filter(d => d.paceLight);
+  r.judgedDays = clocked.length;
+  r.greenDays = clocked.filter(d => d.paceLight === 'green').length;
+
+  // A week or month is judged with the slowest day set aside (see forgivingPace).
+  const fair = multiDay ? forgivingPace(r) : { pace: r.pace, setAside: [] };
+  r.paceJudged = fair.pace;
+  r.setAsideDays = fair.setAside;
+
+  r.paceLight = r.paceJudged != null
+    ? lightHigh(r.paceJudged, s.paceGreen, s.paceYellow)
+    : r.pickPoints > 0 && !r.excusedDays ? lightHigh(r.pointsPerDay / 8, s.paceGreen, s.paceYellow) : null;
   // Mistakes are judged as a rate per 100 packages, but one mistake alone is
   // never worse than yellow: on a short day the rate would be harsh.
   const rateLight = lightLow(r.mistakesPer100, s.mistakesPer100Green, s.mistakesPer100Yellow);
@@ -301,9 +361,11 @@ function finishRow(r, s) {
     : r.mistakes === 0 ? 'green'
     : r.mistakes === 1 && rateLight === 'red' ? 'yellow'
     : rateLight;
-  const lateShare = r.daysWorked ? r.lateDays / r.daysWorked : 0;
+  // Late: on a single day, late is red. Over a week or month, one late day per
+  // 5 worked is a heads-up (yellow), more than that is red.
+  const lateAllowed = multiDay ? Math.max(1, Math.floor(r.daysWorked / 5)) : 0;
   r.onTimeLight = r.person.startTime && r.daysWorked
-    ? (r.lateDays === 0 ? 'green' : lateShare <= 0.2 ? 'yellow' : 'red')
+    ? (r.lateDays === 0 ? 'green' : r.lateDays <= lateAllowed ? 'yellow' : 'red')
     : null;
   r.overall = worst(r.paceLight, r.mistakesLight, r.onTimeLight);
   return r;

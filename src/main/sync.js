@@ -8,6 +8,7 @@ import { read, write, readSecrets } from './storage.js';
 import { shipstation, toShipment, toOrder } from './shipstation.js';
 import { shopify, fetchRefunds, fetchDraftOrders } from './shopify.js';
 import { withDefaults } from '../shared/metrics.js';
+import { uid } from '../shared/ids.js';
 
 const DAY = 864e5;
 const KEEP_DAYS = 120;
@@ -43,11 +44,17 @@ async function doSync({ days } = {}, report) {
     if (!secrets.shipstation?.key) throw new Error('ShipStation is not connected yet.');
     if (secrets.shipstation.key === 'demo') { report('Demo data: nothing to sync', 100); return { ok: true }; }
     const fullDays = days ?? (meta.shipmentsSyncedAt ? null : FIRST_RUN_DAYS);
-    await syncShipStation(secrets.shipstation, settings, meta, fullDays, started, report);
+    try {
+      await syncShipStation(secrets.shipstation, settings, meta, fullDays, started, report);
+    } finally {
+      // Even if a later step fails, whoever printed the labels already read
+      // gets onto the team, so names always show.
+      addNewPeople(meta);
+      meta.diag = diagnose();
+    }
     if (secrets.shopify?.clientId) {
       await syncShopify(secrets.shopify, meta, fullDays, started, report);
     }
-    addNewPeople(meta);
     Object.assign(meta, { lastSyncAt: Date.now(), lastSyncOk: true, lastError: null });
     write('meta', meta);
     report('Done', 100);
@@ -108,20 +115,75 @@ async function syncShopify(keys, meta, fullDays, now, report) {
 
 /**
  * Anyone who printed a label but isn't on the team list yet gets added, so the
- * board fills itself. Gus can hide or merge them in Settings.
+ * board fills itself. Gus can hide or merge them in Settings. A label whose
+ * login isn't in ShipStation's user list still gets a person ("ShipStation
+ * login 1a2b3c"), so the work is never lost from the board.
  */
-function addNewPeople(meta) {
+export function addNewPeople(meta) {
   const people = read('people', []);
   const users = read('ssusers', []);
-  const linked = new Set(people.flatMap(p => p.ssUserIds || []).map(String));
-  const ignored = new Set((meta.ignoredUserIds || []).map(String));
-  const shippers = new Set(read('shipments', []).map(s => String(s.userId)));
+  const linked = new Set(people.flatMap(p => p.ssUserIds || []).map(uid));
+  const ignored = new Set((meta.ignoredUserIds || []).map(uid));
+  const counts = new Map();
+  for (const s of read('shipments', [])) {
+    const id = uid(s.userId);
+    if (id && !s.voided) counts.set(id, (counts.get(id) || 0) + 1);
+  }
+  const byId = new Map(users.map(u => [uid(u.userId), u]));
   let changed = false;
-  for (const u of users) {
-    const id = String(u.userId);
-    if (linked.has(id) || ignored.has(id) || !shippers.has(id)) continue;
-    people.push({ id: crypto.randomUUID(), name: u.name || u.userName || 'New person', active: true, ssUserIds: [id], shopifyNames: [u.name].filter(Boolean), startTime: '', workdays: null });
+  for (const [id] of [...counts].sort((a, b) => b[1] - a[1])) {
+    if (linked.has(id) || ignored.has(id)) continue;
+    const u = byId.get(id);
+    const name = (u?.name || u?.userName || `ShipStation login ${id.slice(0, 6)}`).trim();
+    people.push({
+      id: crypto.randomUUID(), name, active: true, ssUserIds: [id], shopifyNames: [name],
+      email: /@/.test(u?.userName || '') ? u.userName.trim() : '', startTime: '', workdays: null,
+    });
+    linked.add(id);
     changed = true;
   }
   if (changed) write('people', people);
+}
+
+/**
+ * A plain health check of what ShipStation sent, shown in Settings and in the
+ * support report: how many labels name who printed them, and whether those
+ * logins match ShipStation's user list and the team.
+ */
+export function diagnose() {
+  const shipments = read('shipments', []).filter(s => !s.voided);
+  const users = new Set(read('ssusers', []).map(u => uid(u.userId)));
+  const team = new Set(read('people', []).filter(p => p.active !== false).flatMap(p => p.ssUserIds || []).map(uid));
+  const logins = new Set();
+  let withLogin = 0, knownLogin = 0, onTeam = 0;
+  for (const s of shipments) {
+    const id = uid(s.userId);
+    if (!id) continue;
+    withLogin++;
+    logins.add(id);
+    if (users.has(id)) knownLogin++;
+    if (team.has(id)) onTeam++;
+  }
+  return {
+    at: Date.now(), labels: shipments.length, withLogin, knownLogin, onTeam,
+    logins: logins.size, users: users.size, orders: read('orders', []).length,
+  };
+}
+
+/**
+ * Older versions stored login ids exactly as ShipStation sent them. Bring every
+ * stored id to the one comparable form (see shared/ids.js). Safe to run often.
+ */
+export function normalizeStoredIds() {
+  const meta = read('meta', {});
+  if (meta.idsVersion === 2) return false;
+  const fix = (name, f) => { const v = read(name, null); if (v) write(name, f(v)); };
+  fix('ssusers', list => list.map(u => ({ ...u, userId: uid(u.userId) })));
+  fix('shipments', list => list.map(x => ({ ...x, userId: uid(x.userId) })));
+  fix('orders', list => list.map(o => ({ ...o, assignedUserId: uid(o.assignedUserId) })));
+  fix('people', list => list.map(p => ({ ...p, ssUserIds: [...new Set((p.ssUserIds || []).map(uid).filter(Boolean))] })));
+  meta.ignoredUserIds = (meta.ignoredUserIds || []).map(uid).filter(Boolean);
+  meta.idsVersion = 2;
+  write('meta', meta);
+  return true;
 }

@@ -23,17 +23,21 @@ function ensureDir() {
   fs.mkdirSync(dir(), { recursive: true });
 }
 
-/** Read a JSON data file, or `fallback` when it doesn't exist yet. Cached in memory. */
+/**
+ * Read a JSON data file, or `fallback` when it doesn't exist yet. Files are
+ * cached in memory once read; a missing file isn't, so each caller gets its
+ * own fallback until the file is written.
+ */
 export function read(name, fallback) {
   if (cache.has(name)) return cache.get(name);
-  let value = fallback;
   try {
-    value = JSON.parse(fs.readFileSync(file(name), 'utf8'));
+    const value = JSON.parse(fs.readFileSync(file(name), 'utf8'));
+    cache.set(name, value);
+    return value;
   } catch (e) {
     if (e.code !== 'ENOENT') console.error(`[storage] couldn't read ${name}:`, e.message);
+    return fallback;
   }
-  cache.set(name, value);
-  return value;
 }
 
 /** Write a JSON data file safely: write a temp file, then swap it in. */
@@ -41,8 +45,24 @@ export function write(name, value) {
   ensureDir();
   const tmp = `${file(name)}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(value));
-  fs.renameSync(tmp, file(name));
+  swapIn(tmp, file(name));
   cache.set(name, value);
+}
+
+/**
+ * Replace `dest` with `tmp`. On Windows an antivirus scan or the search indexer
+ * can hold the old file for a moment and the swap fails with EPERM/EBUSY, so
+ * wait a little and retry, and as a last resort copy over it.
+ */
+function swapIn(tmp, dest) {
+  const busy = e => ['EPERM', 'EBUSY', 'EACCES'].includes(e.code);
+  for (let attempt = 0; ; attempt++) {
+    try { fs.renameSync(tmp, dest); return; } catch (e) {
+      if (!busy(e)) throw e;
+      if (attempt >= 6) { fs.copyFileSync(tmp, dest); fs.rmSync(tmp, { force: true }); return; }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40 * (attempt + 1));
+    }
+  }
 }
 
 // API keys are loaded once at start-up (loadSecrets) and kept in memory, so

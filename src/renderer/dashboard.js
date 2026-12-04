@@ -2,12 +2,12 @@
 // numbers and every person ranked by work points, click a person for their
 // day-by-day record.
 
-import { app } from './app.js';
-import { periodReport, dailyTrend, withDefaults } from '../shared/metrics.js';
+import { app, reload, route } from './app.js';
+import { periodReport, dailyTrend, withDefaults, suggestTargets, EXCUSE_REASONS } from '../shared/metrics.js';
 import { officeWork } from '../shared/assemble.js';
 import { KINDS, NOT_PACKING } from '../shared/returns.js';
 import { addDays } from '../shared/time.js';
-import { esc, fmt, pct, hrs, chip, dot, clockFromMinutes, clock, timeLabel, shortDate, periodLabel } from './ui.js';
+import { esc, fmt, pct, hrs, chip, dot, clockFromMinutes, clock, timeLabel, shortDate, periodLabel, toast, showEmailPreview } from './ui.js';
 import { trendBars, paceGauge } from './charts.js';
 
 /** Column help shown on hover, so nobody has to guess what a number means. */
@@ -16,7 +16,8 @@ const HELP = {
   packages: 'Labels this person printed in ShipStation (voids and return labels not counted).',
   items: 'Total units in the packages they packed.',
   picked: 'Orders assigned to them in ShipStation that shipped (their picking).',
-  pace: 'Points per working hour. Working hours = first label to last label, minus breaks longer than the gap limit.',
+  pace: 'Points per working hour. Working hours = first label to last label, minus breaks longer than the gap limit. For a week or month the color sets aside each person\'s slowest day (marked †).',
+  onTarget: 'Days their pace was green, out of the days on the clock (excused days don\'t count).',
   hours: 'Working hours read from label times (an estimate, not a time clock).',
   started: 'Average time of their first label of the day.',
   late: 'Days the first label came later than their start time + the allowance in Settings.',
@@ -53,6 +54,8 @@ export async function renderDashboard(el) {
       </div>
     </div>
 
+    ${healthCallouts(r)}
+
     <div class="tiles">
       <div class="tile"><span>Packages shipped</span><b class="num">${fmt(r.team.packages)}</b><small>${fmt(r.team.units)} items</small></div>
       <div class="tile"><span>Work points</span><b class="num">${fmt(r.team.points, 0)}</b><small>Sized to the orders</small></div>
@@ -70,6 +73,7 @@ export async function renderDashboard(el) {
           <th class="n" title="${esc(HELP.items)}">Items</th>
           <th class="n" title="${esc(HELP.picked)}">Picked</th>
           <th class="n" title="${esc(HELP.pace)}">Pace</th>
+          ${kind !== 'day' ? `<th class="n" title="${esc(HELP.onTarget)}">On target</th>` : ''}
           <th class="n" title="${esc(HELP.hours)}">Hours</th>
           <th class="n" title="${esc(HELP.started)}">Started</th>
           <th class="n" title="${esc(HELP.late)}">Late</th>
@@ -90,7 +94,8 @@ export async function renderDashboard(el) {
               <td class="n">${fmt(x.packages)}</td>
               <td class="n">${fmt(x.units)}</td>
               <td class="n">${fmt(x.picked)}</td>
-              <td class="n">${dot(x.paceLight)}${fmt(x.pace, 1)}</td>
+              <td class="n" ${x.setAsideDays?.length ? `data-tip="${esc(`${fmt(x.pace, 1)} with every day. ${fmt(x.paceJudged, 1)} with the slowest day (${x.setAsideDays.map(shortDate).join(', ')}) set aside: that's what the color uses.`)}"` : ''}>${dot(x.paceLight)}${fmt(x.paceJudged ?? x.pace, 1)}${x.setAsideDays?.length ? '†' : ''}</td>
+              ${kind !== 'day' ? `<td class="n">${x.judgedDays ? `${x.greenDays}/${x.judgedDays}` : '—'}</td>` : ''}
               <td class="n">${x.hours ? fmt(x.hours, 1) : '—'}</td>
               <td class="n">${clockFromMinutes(x.avgFirstMinutes)}</td>
               <td class="n">${x.person.startTime ? `${dot(x.onTimeLight)}${x.lateDays}` : '<span class="muted" title="Set a start time in Settings">—</span>'}</td>
@@ -98,12 +103,12 @@ export async function renderDashboard(el) {
               <td class="n">${dot(x.mistakesLight)}${x.mistakes}</td>
               <td class="n">${o ? `${o.refunds} / ${o.phoneOrders}` : '—'}</td>
             </tr>`;
-          }).join('') || '<tr><td colspan="14" class="muted" style="padding:20px">Nobody shipped anything in this period yet.</td></tr>'}
+          }).join('') || `<tr><td colspan="15" class="muted" style="padding:20px">${app.data.people.length ? 'Nobody shipped anything in this period yet.' : 'Nobody is on the team list yet (see above).'}</td></tr>`}
         </tbody>
       </table>
     </div>
     <p class="small muted">Dashed line = the green goal for this period (${fmt(goalPerDay)} points a day: ${s.paceGreen} an hour × 8 hours). Pace dot: ${chip('green')} ${s.paceGreen}+ an hour · ${chip('yellow')} ${s.paceYellow}+ · ${chip('red')} below. Hover a column name to see how it's counted.
-      ${r.unlinked ? `<br><b>${r.unlinked} packages</b> were printed by ShipStation logins that aren't on the team list. <a href="#/settings">Add or ignore them in Settings</a>.` : ''}
+      ${r.unlinked && app.data.people.length ? `<br><b>${r.unlinked} packages</b> were printed by ShipStation logins that aren't on the team list. <a href="#" id="addLogins">Add them to the team</a> or ignore them in <a href="#/settings">Settings</a>.` : ''}
       ${office.unattributedRefunds ? `<br>${office.unattributedRefunds} refunds in this period don't name a staff member in Shopify.` : ''}</p>
   </div>`;
 
@@ -114,6 +119,58 @@ export async function renderDashboard(el) {
   el.querySelector('#pdf').onclick = () => window.sz.saveReport('pdf');
   el.querySelector('#png').onclick = () => window.sz.saveReport('png');
   el.querySelectorAll('tbody tr[data-id]').forEach(tr => tr.onclick = () => openPerson(tr.dataset.id, r));
+  wireCallouts(el);
+}
+
+/**
+ * Problems with the setup itself, shown above the numbers with a one-click fix:
+ * nobody on the team, ShipStation not naming who printed labels, or targets
+ * that are still the starting guesses.
+ */
+function healthCallouts(r) {
+  const out = [];
+  const diag = app.state.meta?.diag;
+  const active = app.data.people.filter(p => p.active !== false);
+  if (diag && diag.labels > 0 && diag.withLogin === 0) {
+    out.push(`<div class="callout bad"><h3>ShipStation isn't saying who printed the labels</h3>
+      <p>${fmt(diag.labels)} labels were read, but none of them name a ShipStation login, so nobody can be credited. Copy the support report and send it to Erasto.</p>
+      <div class="row"><button class="btn" id="copyReport">Copy the support report</button></div></div>`);
+  } else if (!active.length && app.data.shipments.length) {
+    out.push(`<div class="callout warn"><h3>Nobody is on the team list yet</h3>
+      <p>${fmt(diag?.logins || 0)} ShipStation logins printed labels. Add them and every person's numbers show up here.</p>
+      <div class="row"><button class="btn" id="addAll">Add everyone who printed labels</button><a href="#/settings">or set up the team by hand</a></div></div>`);
+  }
+  const s = withDefaults(app.data.settings);
+  if (active.length && !s.targetsFromData) {
+    const t = suggestTargets(app.data);
+    if (t && Math.abs(t.paceGreen - s.paceGreen) >= 1) {
+      out.push(`<div class="callout info"><h3>Set the pace targets from your team's real numbers</h3>
+        <p>The targets are still the starting guess (green at ${fmt(s.paceGreen, 1)} points an hour). Over the last 4 weeks your team's typical pace was about <b>${fmt(t.paceGreen, 1)}</b>. Suggested: green at ${fmt(t.paceGreen, 1)}+, yellow at ${fmt(t.paceYellow, 1)}+.</p>
+        <div class="row"><button class="btn" id="useTargets" data-g="${t.paceGreen}" data-y="${t.paceYellow}">Use these targets</button><a href="#/settings">or set them in Settings</a></div></div>`);
+    }
+  }
+  return out.join('');
+}
+
+/** The one-click fixes in the callouts. */
+function wireCallouts(el) {
+  const add = async ev => {
+    ev?.preventDefault();
+    const n = await window.sz.addPeopleFromLogins();
+    await reload(); route();
+    toast(`${n} people on the team. Add their emails in Settings so they get their reports.`);
+  };
+  el.querySelector('#addAll')?.addEventListener('click', add);
+  el.querySelector('#addLogins')?.addEventListener('click', add);
+  el.querySelector('#copyReport')?.addEventListener('click', async () => {
+    await navigator.clipboard.writeText(await window.sz.supportReport());
+    toast('Copied. Paste it into a text or email to Erasto.');
+  });
+  el.querySelector('#useTargets')?.addEventListener('click', async ev => {
+    await window.sz.saveSettings({ paceGreen: Number(ev.target.dataset.g), paceYellow: Number(ev.target.dataset.y), targetsFromData: true });
+    await reload(); route();
+    toast('Targets set from the last 4 weeks.');
+  });
 }
 
 /** The side drawer with one person's record for the selected period. */
@@ -136,11 +193,12 @@ function openPerson(personId, r) {
   d.innerHTML = `<div class="page">
     <div class="row spread">
       <div class="row"><h1>${esc(x.person.name)}</h1>${chip(x.overall)}</div>
-      <button class="btn ghost" id="close">Close ✕</button>
+      <div class="row"><button class="btn ghost small" id="preview" title="What ${esc(x.person.name)} gets by email">Preview their email</button><button class="btn ghost" id="close">Close ✕</button></div>
     </div>
-    <p class="muted">${esc(periodLabel(r))}${x.person.startTime ? ` · starts ${timeLabel(x.person.startTime)}` : ' · no start time set'}</p>
+    <p class="muted">${esc(periodLabel(r))}${x.person.startTime ? ` · starts ${timeLabel(x.person.startTime)}` : ' · no start time set'}${x.person.email ? ` · reports go to ${esc(x.person.email)}` : ' · no email yet'}</p>
+    ${x.setAsideDays?.length ? `<p class="note">Fair to an off day: the color uses pace ${fmt(x.paceJudged, 1)}, with the slowest day (${x.setAsideDays.map(shortDate).join(', ')}) set aside. With every day it's ${fmt(x.pace, 1)}.</p>` : ''}
     <div class="grid2">
-      <div class="panel" style="justify-items:center">${paceGauge(x.pace, s.paceGreen, s.paceYellow)}
+      <div class="panel" style="justify-items:center">${paceGauge(x.paceJudged ?? x.pace, s.paceGreen, s.paceYellow)}
         <p class="small muted">${chip(x.paceLight, x.paceLight ? `Pace ${({ green: 'on target', yellow: 'a bit slow', red: 'behind' })[x.paceLight]}` : 'No pace yet')}</p></div>
       <div class="tiles" style="grid-template-columns:1fr 1fr">
         <div class="tile"><span>Work points</span><b>${fmt(x.points, 0)}</b><small>${fmt(x.packPoints, 0)} packing · ${fmt(x.pickPoints, 0)} picking</small></div>
@@ -151,7 +209,7 @@ function openPerson(personId, r) {
     </div>
     <div class="panel"><h3>Points per day</h3>${trendBars(trend, { label: dd => shortDate(dd).replace(/^\w+ /, ''), target: s.paceGreen * 8 })}</div>
     <div class="tablewrap"><table class="days">
-      <thead><tr><th>Day</th><th>First label</th><th>Last label</th><th>Packages</th><th>Points</th><th>Hours</th><th>Pace</th><th>Breaks</th><th>Longest gap</th></tr></thead>
+      <thead><tr><th>Day</th><th>First label</th><th>Last label</th><th>Packages</th><th>Points</th><th>Hours</th><th>Pace</th><th>Breaks</th><th>Longest gap</th><th title="A day that wasn't normal (receiving, phones, training, sick) can be taken off the clock: its points still count, its pace and start time don't.">Off the clock?</th></tr></thead>
       <tbody>${days.map(day => {
         const dd = x.days[day];
         const rd = dd.read;
@@ -161,10 +219,13 @@ function openPerson(personId, r) {
           <td>${rd ? clock(rd.last, s.timezone) : '—'}</td>
           <td>${dd.packages || 0}</td><td>${fmt(dd.points, 1)}</td>
           <td>${rd ? fmt(rd.hours, 1) : '—'}</td>
-          <td>${rd && rd.hours >= 0.5 ? fmt(dd.points / rd.hours, 1) : '—'}</td>
+          <td>${dd.pace != null ? `${dot(dd.paceLight)}${fmt(dd.pace, 1)}` : '—'}${x.setAsideDays?.includes(day) ? ' <span class="tag" title="Slowest day, set aside for the period\'s color">set aside</span>' : ''}</td>
           <td>${rd ? `${rd.breaks} (${Math.round(rd.breakMinutes)} min)` : '—'}${rd?.batchPrinted ? ' *' : ''}</td>
-          <td>${rd ? `${Math.round(rd.longestGapMinutes)} min` : '—'}</td></tr>`;
-      }).join('') || '<tr><td colspan="9" class="muted">No labels in this period.</td></tr>'}</tbody>
+          <td>${rd ? `${Math.round(rd.longestGapMinutes)} min` : '—'}</td>
+          <td>${dd.excused
+            ? `<span class="tag ex">${esc(EXCUSE_REASONS[dd.excused] || dd.excused)}</span> <a href="#" data-unexcuse="${esc(day)}">undo</a>`
+            : rd ? `<span class="excuse"><select data-excuse="${esc(day)}" aria-label="Take ${esc(shortDate(day))} off the clock"><option value="">Normal day</option>${Object.entries(EXCUSE_REASONS).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}</select></span>` : ''}</td></tr>`;
+      }).join('') || '<tr><td colspan="10" class="muted">No labels in this period.</td></tr>'}</tbody>
     </table></div>
     ${x.batchDays ? '<p class="small muted">* labels printed in batches that day, so gaps and pace say less.</p>' : ''}
     <div class="panel"><h3>Mistakes in this period</h3>
@@ -176,7 +237,24 @@ function openPerson(personId, r) {
   back.onclick = close;
   document.body.append(back, d);
   d.querySelector('#close').onclick = close;
-  d.querySelectorAll('a').forEach(a => a.addEventListener('click', close));
+  d.querySelectorAll('a[href^="#/"]').forEach(a => a.addEventListener('click', close));
+  // Excuse a day (or undo it): points stay, the clock doesn't count that day.
+  const excuse = async (day, reason) => {
+    await window.sz.excuseDay(personId, day, reason || null);
+    await reload();
+    close();
+    const again = periodReport(app.data, r.kind, r.offset);
+    openPerson(personId, again);
+    toast(reason ? `${shortDate(day)} is off the clock for ${x.person.name}. Points still count.` : `${shortDate(day)} counts normally again.`);
+  };
+  d.querySelectorAll('[data-excuse]').forEach(sel => sel.onchange = () => sel.value && excuse(sel.dataset.excuse, sel.value));
+  d.querySelectorAll('[data-unexcuse]').forEach(a => a.onclick = ev => { ev.preventDefault(); excuse(a.dataset.unexcuse, null); });
+  d.querySelector('#preview').onclick = async () => {
+    const kind = r.kind === 'day' ? 'daily' : r.kind === 'week' ? 'weekly' : 'monthly';
+    const msg = await window.sz.previewEmail(personId, kind);
+    if (!msg) return toast(`${x.person.name} has no counted work in that period, so no email would go out.`, true);
+    showEmailPreview(msg, `${x.person.name}'s ${kind} email`);
+  };
 }
 
 /** Minutes a first label came after start + allowance (0 or null if on time). */
